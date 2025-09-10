@@ -1,0 +1,263 @@
+---
+title: 'Proyecto 1: Modelo ARIMA o SARIMA para la Cartera de Factoring'
+author: "Pablo Rubiano Cardoso"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    latex_engine: xelatex
+  html_document:
+    toc: true
+    toc_float: true
+    theme: united
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+# Carga de todas las librerías necesarias para el proyecto
+library(readxl)
+library(tidyverse)
+library(lubridate)
+library(forecast)
+library(tseries)
+library(ggplot2)
+library(ggfortify)
+library(knitr)
+library(scales)
+
+# Configuración del tema para los gráficos
+theme_set(theme_minimal())
+```
+
+# 1. Introducción
+
+En este proyecto se trabajará con la variable correspondiente al valor total de la cartera mensual de una empresa de factoring. Esta variable refleja el monto acumulado de las cuentas por cobrar gestionadas por la compañía en cada mes, lo cual permite evaluar tanto la evolución de la actividad comercial como la estabilidad financiera de la empresa.
+La información utilizada proviene de fuentes internas de la empresa, específicamente de los registros contables y de gestión de cartera. Los datos abarcan el periodo comprendido entre enero de 2022 y diciembre de 2024, con una frecuencia mensual.
+
+## 1.1. Carga y Preparación de los Datos
+
+En este primer paso, cargamos los datos desde el archivo de Excel y los procesamos para obtener una serie de tiempo mensual del valor total de la cartera.
+
+```{r load-data}
+ruta_archivo <- "/Users/pablorubiano/Library/CloudStorage/OneDrive-LatamTradeCapital/Pablo Rubiano/MAESTRIA/3er semestre/series_de_tiempo/proyecto_final/base_cartera.xlsx"
+
+tryCatch({
+  datos_originales <- read_excel(ruta_archivo)
+  cartera_mensual <- datos_originales %>%
+    select(Fecha, `Valor Girado`) %>% 
+    mutate(Fecha = floor_date(as.Date(Fecha), "month")) %>%
+    group_by(Fecha) %>%
+    summarise(Valor_Total_Cartera = sum(`Valor Girado`, na.rm = TRUE)) %>% 
+    ungroup() %>%
+    arrange(Fecha)
+
+  start_year <- year(min(cartera_mensual$Fecha))
+  start_month <- month(min(cartera_mensual$Fecha))
+  serie_cartera <- ts(cartera_mensual$Valor_Total_Cartera, frequency = 12, start = c(start_year, start_month))
+  
+  kable(head(cartera_mensual), caption = "Primeros 6 Meses de la Serie de Cartera")
+}, error = function(e) {
+  print("Error durante la carga o procesamiento. Revisa la ruta y los nombres de las columnas.")
+  print(e)
+})
+```
+
+# 2. Análisis Exploratorio de la Serie Original
+
+Visualizamos la serie de tiempo para identificar sus componentes principales como tendencia, estacionalidad y cambios en la varianza.
+```{r plot-original-series}
+autoplot(serie_cartera, ts.colour = "#0072B2", ts.size = 1) +
+  labs(title = "Evolución Mensual de la Cartera Total", x = "Año", y = "Valor de la Cartera ($)") +
+  scale_y_continuous(labels = dollar_format(prefix = "$", scale = 1e-6, suffix = "M"))
+
+autoplot(decompose(serie_cartera, type="multiplicative"), ts.colour = "#0072B2") +
+  labs(title = "Descomposición Multiplicativa de la Serie de Cartera")
+```
+
+Basado en el gráfico de descomposición multiplicativa, se observan las siguientes características:
+
+Tendencia no lineal: La serie muestra un claro crecimiento desde 2022 hasta un máximo a finales de 2023, seguido de una fase decreciente en 2024.
+
+Estacionalidad: Se confirma un fuerte patrón estacional anual, con picos a mitad y final de año, y valles al inicio.
+
+Heterocedasticidad: La amplitud de las oscilaciones parece ser mayor cuando el nivel de la serie es más alto, sugiriendo que la varianza no es constante.
+
+# 3. Metodología de Box-Jenkins
+Seguiremos los pasos de identificación, estimación y verificación para encontrar el mejor modelo.
+
+## 3.1. Transformaciones para Alcanzar la Estacionariedad
+Aplicaremos las transformaciones necesarias para estabilizar la media y la varianza.
+
+```{r stationarity-transformation}
+D <- nsdiffs(serie_cartera)
+cat(paste("Diferenciaciones estacionales (D) sugeridas:", D, "\n"))
+serie_transformada <- serie_cartera
+if (D > 0) {
+  serie_transformada <- diff(serie_transformada, lag = 12, differences = D)
+}
+d <- ndiffs(serie_transformada, test = "kpss")
+cat(paste("Diferenciaciones regulares (d) sugeridas:", d, "\n"))
+if (d > 0) {
+  serie_transformada <- diff(serie_transformada, lag = 1, differences = d)
+}
+serie_estacionaria <- serie_transformada
+cat("\nPrueba de Dickey-Fuller en la serie final transformada:\n")
+print(adf.test(serie_estacionaria))
+
+autoplot(serie_estacionaria, ts.colour = "#E69F00") +
+  labs(title = "Serie de Cartera Estacionaria",
+       subtitle = paste("Después de aplicar D=", D, " estacional y d=", d, " regular", sep=""),
+       x = "Año", y = "Valores diferenciados")
+```
+
+Los tests automáticos sugirieron que no era necesaria una diferenciación estacional (D=0), pero sí dos diferenciaciones regulares (d=2) para remover la compleja tendencia no lineal. La prueba de Dickey-Fuller Aumentada (p-valor < 0.05) confirma que la serie transformada ahora es estacionaria.
+
+## 3.2. Identificación del Modelo (ACF y PACF)
+
+Analizamos los gráficos de autocorrelación (ACF) y autocorrelación parcial (PACF) de la serie estacionaria hasta 24 rezagos para confirmar la ausencia de patrones estacionales.
+
+```{r acf-pacf}
+ggtsdisplay(serie_estacionaria, main = "ACF y PACF de la Serie Estacionaria", lag.max = 24)
+```
+
+Dado que D=0, no se consideran componentes estacionales. El gráfico PACF muestra un corte abrupto después del rezago 2, mientras que el ACF decae lentamente. Al extender la vista a 24 rezagos, se confirma la ausencia de picos significativos en los múltiplos de 12, reforzando la decisión de usar P=0 y Q=0. El patrón sigue apuntando a un proceso Autorregresivo de orden 2 (AR(2)). Por lo tanto, se proponen los siguientes modelos candidatos:
+Modelo 1 - ARIMA(2,2,0): El modelo teórico principal sugerido por los gráficos.
+Modelo 2 - ARIMA(2,2,1): Un modelo mixto como alternativa.
+
+## 3.3. Estimación y Verificación de Modelos
+
+Estimamos los parámetros de los modelos candidatos y del sugerido por auto.arima, forzando d=2 y D=0.
+
+```{r estimate-models}
+modelo1 <- Arima(serie_cartera, order = c(2,2,0))
+checkresiduals(modelo1)
+```
+
+```{r estimate-models2}
+modelo2 <- Arima(serie_cartera, order = c(2,2,1))
+checkresiduals(modelo2)
+```
+
+```{r estimate-models3}
+modelo_auto <- auto.arima(serie_cartera, d=2, D=0, stepwise = FALSE, approximation = FALSE)
+checkresiduals(modelo_auto)
+```
+
+La verificación de residuos (`checkresiduals`) para los tres modelos muestra que el ACF de los residuos se mantiene dentro de las bandas de confianza y los p-valores de la prueba Ljung-Box son altos (>0.05). Por lo tanto, los tres modelos son válidos.
+
+## 3.4. Selección del Mejor Modelo
+
+Comparamos los modelos válidos utilizando criterios de información (AICc, BIC).
+
+```{r estimate-models-comparision}
+auto_label <- paste("Auto.arima:", paste(arimaorder(modelo_auto), collapse=" "))
+tabla_comparativa <- data.frame(
+  Modelo = c("ARIMA(2,2,0)", "ARIMA(2,2,1)", auto_label),
+  AICc   = c(modelo1$aicc, modelo2$aicc, modelo_auto$aicc),
+  BIC    = c(BIC(modelo1), BIC(modelo2), BIC(modelo_auto))
+)
+kable(tabla_comparativa, caption = "Tabla Comparativa de Modelos Candidatos (d=2, D=0)", digits = 2)
+```
+El modelo ARIMA(2,2,0) presenta los valores más bajos tanto de AICc como de BIC, indicando el mejor equilibrio entre ajuste y parsimonia.
+
+
+Ecuación del Modelo Seleccionado
+El modelo ganador es un ARIMA(2,2,0). Su ecuación es:
+  
+$$ (1 - \phi_1 B - \phi_2 B^2)(1-B)^2 Y_t = \varepsilon_t $$
+ 
+# 4. Evaluación Predictiva
+
+## 4.1. División de la Muestra (Train/Test)
+
+La evaluación del poder predictivo requiere dividir la serie, pero el modelo ARIMA(2,2,0) es inestable en conjuntos de datos reducidos. Por lo tanto, se adopta un enfoque pragmático: comparar dos modelos más simples y estables (d=1) para realizar esta prueba. Este paso no invalida el modelo final, sino que sirve como un ejercicio complementario para entender la dinámica predictiva de la serie.
+
+```{r train-test-stable-final}
+h <- 6
+train_set <- window(serie_cartera, end = time(serie_cartera)[length(serie_cartera) - h])
+test_set <- window(serie_cartera, start = time(serie_cartera)[length(serie_cartera) - h + 1])
+modelo_A_train <- auto.arima(train_set, d=1, D=1, stepwise=FALSE, approximation=FALSE)
+modelo_B_train <- auto.arima(train_set, d=1, D=0, stepwise=FALSE, approximation=FALSE)
+forecast_A <- forecast(modelo_A_train, h = h)
+forecast_B <- forecast(modelo_B_train, h = h)
+
+serie_df <- data.frame(Fecha = as.numeric(time(serie_cartera)), Valor = as.numeric(serie_cartera))
+forecast_A_df <- as.data.frame(forecast_A); forecast_A_df$Fecha <- as.numeric(time(forecast_A$mean))
+forecast_B_df <- as.data.frame(forecast_B); forecast_B_df$Fecha <- as.numeric(time(forecast_B$mean))
+
+ggplot(serie_df, aes(x = Fecha, y = Valor)) +
+  geom_line(aes(color = "Datos Reales"), size = 1) +
+  geom_line(data = forecast_A_df, aes(x = Fecha, y = `Point Forecast`, color = "Modelo Estable A (SARIMA)"), size = 1, linetype = "dashed") +
+  geom_line(data = forecast_B_df, aes(x = Fecha, y = `Point Forecast`, color = "Modelo Estable B (ARIMA)"), size = 1, linetype = "dashed") +
+  labs(title = "Comparación de Pronósticos de Modelos Estables (Test Set)", x = "Año", y = "Valor de la Cartera ($)", color = "Modelos") +
+  scale_y_continuous(labels = dollar_format(prefix = "$", scale = 1e-6, suffix = "M")) +
+  scale_color_manual(values = c("Datos Reales" = "black", "Modelo Estable A (SARIMA)" = "#0072B2", "Modelo Estable B (ARIMA)" = "#E69F00")) +
+  theme(legend.position = "bottom")
+
+acc_A <- accuracy(forecast_A, test_set)
+acc_B <- accuracy(forecast_B, test_set)
+tabla_accuracy <- rbind(acc_A, acc_B)
+rownames(tabla_accuracy) <- c("Estable A (Train)", "Estable A (Test)", "Estable B (Train)", "Estable B (Test)")
+kable(tabla_accuracy, caption = "Métricas de Precisión de los Modelos Estables", digits = 2)
+```
+
+Se comparó un modelo SARIMA estable (Modelo A) contra un ARIMA estable (Modelo B). La tabla de métricas y el gráfico muestran que el Modelo B (ARIMA simple) tuvo un desempeño superior en el conjunto de prueba. Esto refuerza la conclusión principal de que, para esta serie, la estacionalidad no es un componente predictivo robusto, y un modelo de tendencia simple es más fiable.
+
+## 4.2. Análisis de Validación Cruzada
+
+Este método evalúa el poder predictivo promedio de los modelos teóricos (d=2) a lo largo de toda la serie.
+
+```{r cross-validation-table}
+f_modelo1 <- function(y, h) { forecast(Arima(y, order=c(2,2,0)), h=h) }
+f_modelo2 <- function(y, h) { forecast(Arima(y, order=c(2,2,1)), h=h) }
+errors_cv1 <- tsCV(serie_cartera, f_modelo1, h=1)
+errors_cv2 <- tsCV(serie_cartera, f_modelo2, h=1)
+mse_cv <- data.frame(
+  Modelo = c("ARIMA(2,2,0)", "ARIMA(2,2,1)"),
+  MSE_CV = c(mean(errors_cv1^2, na.rm=TRUE), mean(errors_cv2^2, na.rm=TRUE))
+)
+kable(mse_cv, caption = "Resultados de Validación Cruzada (MSE)", digits = 2)
+```
+
+La validación cruzada confirma que el modelo ARIMA(2,2,0) es el más robusto, al presentar un menor Error Cuadrático Medio (MSE). Este resultado, sumado a su mejor desempeño en los criterios de información, solidifica su elección como el modelo final.
+
+# 5. Modelo Final y Pronóstico a 12 Meses
+
+Ajustamos el modelo ganador, ARIMA(2,2,0), con el 100% de los datos y generamos un pronóstico para los próximos 12 meses.
+
+```{r final-forecast-12-periods}
+# Ajustamos el modelo final con TODOS los datos
+modelo_final <- Arima(serie_cartera, order = c(2,2,0)) 
+
+# Pronosticar los próximos 12 meses
+pronostico_final_12p <- forecast(modelo_final, h = 12)
+
+# Gráfico del pronóstico final
+autoplot(pronostico_final_12p) +
+  labs(title = "Pronóstico de la Cartera para los Próximos 12 Meses",
+       subtitle = "Basado en el modelo final ARIMA(2,2,0)",
+       x = "Año", y = "Valor de la Cartera ($)") +
+  scale_y_continuous(labels = dollar_format(prefix = "$", scale = 1e-6, suffix = "M"))
+
+# Tabla con los valores del pronóstico
+kable(as.data.frame(pronostico_final_12p), caption = "Valores del Pronóstico a 12 Meses", digits = 0)
+```
+
+El pronóstico a 12 meses muestra las características del modelo ARIMA(2,2,0). La predicción puntual se estabiliza en el último nivel conocido, una consecuencia matemática de la doble diferenciación (d=2). El hallazgo más crítico es la rápida expansión de los intervalos de confianza, que refleja la alta incertidumbre del modelo a mediano plazo debido a la corta longitud de la serie histórica.
+
+# 6. Conclusión
+
+El modelo final, un ARIMA(2,2,0), fue seleccionado tras un riguroso proceso de identificación, estimación y validación. Su elección se basa en su superioridad en los criterios de información (AICc, BIC) y en la validación cruzada (menor MSE), confirmándolo como el modelo más robusto para capturar la dinámica completa de la serie.
+
+El modelo proyecta una estabilización de la cartera para los próximos 12 meses. Sin embargo, la conclusión más importante del análisis es la alta incertidumbre asociada a este pronóstico, evidenciada por la rápida expansión de los intervalos de confianza.
+
+Recomendaciones de Negocio:
+
+A corto plazo (1-3 meses): El pronóstico es razonablemente confiable y puede ser utilizado para la planificación operativa.
+
+A mediano y largo plazo (4-12 meses): No se debe confiar en la predicción puntual. La verdadera lección del modelo es advertir sobre un período de alta incertidumbre. Para la planificación estratégica, la empresa debe prepararse para un amplio rango de resultados.
+
+En resumen, el modelo final es útil no tanto por predecir un valor exacto, sino por cuantificar la enorme incertidumbre que enfrenta el negocio, recomendando cautela y flexibilidad en la toma de decisiones a largo plazo.
